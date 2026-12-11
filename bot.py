@@ -442,3 +442,4 @@ ADMIN_IDS = {6582295962}
 
 def is_admin(user_id):
     return user_id in ADMIN_IDS
+export JAMENDO_CLIENT_ID="08ea1ba7"
