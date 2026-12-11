@@ -1,6 +1,8 @@
 import asyncio
 import os
 import secrets
+import shutil
+import tempfile
 from aiogram import Bot, Dispatcher, F, types
 from aiogram.filters import CommandStart, Command
 from aiogram.utils.keyboard import InlineKeyboardBuilder
@@ -75,25 +77,46 @@ def search_songs(query: str, limit: int = 10) -> list[dict]:
     return _extract_entries("scsearch", query, limit)
 
 
-def _download_target(target_url: str) -> tuple[str, str, str, int]:
+def _download_target(target_url: str) -> tuple[str, str, str, str, int]:
+    tmp_dir = tempfile.mkdtemp(prefix="dl_")
     opts = {
         **_base_ydl_opts(),
         "format": "bestaudio[ext=m4a]/bestaudio[ext=mp3]/bestaudio",
-        "outtmpl": "%(id)s_%(epoch)s.%(ext)s",
+        "outtmpl": os.path.join(tmp_dir, "%(id)s.%(ext)s"),
         "noplaylist": True,
     }
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(target_url, download=True)
-        if "entries" in info and info["entries"]:
-            info = info["entries"][0]
-        filename = ydl.prepare_filename(info)
-        title = info.get("title") or "Musiqa"
-        performer = info.get("artist") or info.get("uploader") or ""
-        duration = int(info.get("duration") or 0)
-        return filename, title, performer, duration
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(target_url, download=True)
+            if "entries" in info and info["entries"]:
+                info = info["entries"][0]
+
+            file_path = None
+            req_dls = info.get("requested_downloads") or []
+            if req_dls and req_dls[0].get("filepath") and os.path.exists(req_dls[0]["filepath"]):
+                file_path = req_dls[0]["filepath"]
+            else:
+                files = [
+                    os.path.join(tmp_dir, name)
+                    for name in os.listdir(tmp_dir)
+                    if not name.endswith(".part")
+                ]
+                if files:
+                    file_path = files[0]
+
+            if not file_path or not os.path.exists(file_path):
+                raise FileNotFoundError("Audio fayl saqlanmadi.")
+
+            title = info.get("title") or "Musiqa"
+            performer = info.get("artist") or info.get("uploader") or ""
+            duration = int(info.get("duration") or 0)
+            return tmp_dir, file_path, title, performer, duration
+    except Exception:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        raise
 
 
-def download_by_url(url: str, title_hint: str = "") -> tuple[str, str, str, int]:
+def download_by_url(url: str, title_hint: str = "") -> tuple[str, str, str, str, int]:
     try:
         return _download_target(url)
     except Exception as yt_err:
@@ -173,11 +196,18 @@ async def handle_pick(call: types.CallbackQuery):
     await call.answer("⏳ Yuklanmoqda...")
     status_msg = await call.message.answer(f"⏳ Yuklanmoqda: {item['title']}...")
 
-    file_path = None
+    tmp_dir = None
     try:
-        file_path, title, performer, duration = await asyncio.to_thread(
+        tmp_dir, file_path, title, performer, duration = await asyncio.to_thread(
             download_by_url, item["url"], item["title"]
         )
+        size_mb = os.path.getsize(file_path) / (1024 * 1024)
+        if size_mb > 49.5:
+            await status_msg.edit_text(
+                f"Fayl hajmi juda katta ({size_mb:.1f} MB). Telegram botlar 50 MB gacha audio yubora oladi."
+            )
+            return
+
         audio = types.FSInputFile(file_path)
         await call.message.answer_audio(
             audio=audio,
@@ -189,8 +219,8 @@ async def handle_pick(call: types.CallbackQuery):
     except Exception as e:
         await status_msg.edit_text(f"Yuklashda xatolik: {e}")
     finally:
-        if file_path and os.path.exists(file_path):
-            os.remove(file_path)
+        if tmp_dir and os.path.exists(tmp_dir):
+            shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 async def main():
