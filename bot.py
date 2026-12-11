@@ -6,8 +6,13 @@ from aiogram.filters import CommandStart, Command
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 import yt_dlp
 
-# Yangi bot ochganingizdan keyin tokenni shu yerga qo'ying:
 TOKEN = os.getenv("BOT_TOKEN", "YANGI_TOKENINGIZNI_BU_YERGA_QOYING")
+YT_COOKIES = os.getenv("YT_COOKIES", "").strip()
+COOKIE_PATH = "/tmp/yt_cookies.txt" if os.path.isdir("/tmp") else "yt_cookies.txt"
+
+if YT_COOKIES:
+    with open(COOKIE_PATH, "w", encoding="utf-8") as f:
+        f.write(YT_COOKIES + "\n")
 
 bot = Bot(token=TOKEN)
 dp = Dispatcher()
@@ -25,15 +30,24 @@ def fmt_duration(sec) -> str:
     return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
 
 
-def search_songs(query: str, limit: int = 10) -> list[dict]:
-    ydl_opts = {
+def _base_ydl_opts() -> dict:
+    opts = {
         "quiet": True,
         "no_warnings": True,
+    }
+    if YT_COOKIES and os.path.exists(COOKIE_PATH):
+        opts["cookiefile"] = COOKIE_PATH
+    return opts
+
+
+def _extract_entries(search_prefix: str, query: str, limit: int) -> list[dict]:
+    opts = {
+        **_base_ydl_opts(),
         "extract_flat": True,
         "skip_download": True,
     }
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(f"ytsearch{limit}:{query}", download=False)
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(f"{search_prefix}{limit}:{query}", download=False)
         entries = info.get("entries") or []
         results = []
         for e in entries:
@@ -51,21 +65,45 @@ def search_songs(query: str, limit: int = 10) -> list[dict]:
         return results
 
 
-def download_by_url(url: str) -> tuple[str, str, str, int]:
-    ydl_opts = {
-        "format": "bestaudio[ext=m4a]/bestaudio",
+def search_songs(query: str, limit: int = 10) -> list[dict]:
+    try:
+        results = _extract_entries("ytsearch", query, limit)
+        if results:
+            return results
+    except Exception:
+        pass
+    return _extract_entries("scsearch", query, limit)
+
+
+def _download_target(target_url: str) -> tuple[str, str, str, int]:
+    opts = {
+        **_base_ydl_opts(),
+        "format": "bestaudio[ext=m4a]/bestaudio[ext=mp3]/bestaudio",
         "outtmpl": "%(id)s_%(epoch)s.%(ext)s",
         "noplaylist": True,
-        "quiet": True,
-        "no_warnings": True,
     }
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(url, download=True)
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        info = ydl.extract_info(target_url, download=True)
+        if "entries" in info and info["entries"]:
+            info = info["entries"][0]
         filename = ydl.prepare_filename(info)
         title = info.get("title") or "Musiqa"
         performer = info.get("artist") or info.get("uploader") or ""
         duration = int(info.get("duration") or 0)
         return filename, title, performer, duration
+
+
+def download_by_url(url: str, title_hint: str = "") -> tuple[str, str, str, int]:
+    try:
+        return _download_target(url)
+    except Exception as yt_err:
+        is_youtube = "youtube.com" in url or "youtu.be" in url
+        if is_youtube and title_hint:
+            try:
+                return _download_target(f"scsearch1:{title_hint}")
+            except Exception:
+                pass
+        raise yt_err
 
 
 @dp.message(CommandStart())
@@ -137,7 +175,9 @@ async def handle_pick(call: types.CallbackQuery):
 
     file_path = None
     try:
-        file_path, title, performer, duration = await asyncio.to_thread(download_by_url, item["url"])
+        file_path, title, performer, duration = await asyncio.to_thread(
+            download_by_url, item["url"], item["title"]
+        )
         audio = types.FSInputFile(file_path)
         await call.message.answer_audio(
             audio=audio,
