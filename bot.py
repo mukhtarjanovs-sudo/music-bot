@@ -1,352 +1,444 @@
+
 import asyncio
+import logging
 import os
 import re
-import secrets
 import shutil
 import tempfile
-from aiogram import Bot, Dispatcher, F, types
-from aiogram.filters import CommandStart, Command
-from aiogram.utils.keyboard import InlineKeyboardBuilder
-from shazamio import Shazam
+from pathlib import Path
+from urllib.parse import urlparse
+
+import aiohttp
 import yt_dlp
 
-TOKEN = os.getenv("BOT_TOKEN", "YANGI_TOKENINGIZNI_BU_YERGA_QOYING")
-YT_COOKIES = os.getenv("YT_COOKIES", "").strip()
-IG_COOKIES = os.getenv("IG_COOKIES", "").strip()
-
-TMP_ROOT = "/tmp" if os.path.isdir("/tmp") else "."
-YT_COOKIE_PATH = os.path.join(TMP_ROOT, "yt_cookies.txt")
-IG_COOKIE_PATH = os.path.join(TMP_ROOT, "ig_cookies.txt")
-
-if YT_COOKIES:
-    with open(YT_COOKIE_PATH, "w", encoding="utf-8") as f:
-        f.write(YT_COOKIES + "\n")
-
-if IG_COOKIES:
-    with open(IG_COOKIE_PATH, "w", encoding="utf-8") as f:
-        f.write(IG_COOKIES + "\n")
-
-bot = Bot(token=TOKEN)
-dp = Dispatcher()
-
-SEARCH_CACHE: dict[str, list[dict]] = {}
-MAX_CACHE = 300
-
-IG_URL_RE = re.compile(
-    r"https?://(?:www\.)?(?:instagram\.com|instagr\.am)/(?:reel|reels|p|tv|share)/[^\s]+",
-    re.IGNORECASE,
+from aiogram import Bot, Dispatcher, F
+from aiogram.filters import CommandStart
+from aiogram.types import (
+    Message, CallbackQuery, FSInputFile,
+    InlineKeyboardMarkup, InlineKeyboardButton,
+    InputMediaPhoto, InputMediaVideo
 )
 
+# ================ SOZLAMALAR ================
 
-def fmt_duration(sec) -> str:
-    if not sec:
-        return "0:00"
-    sec = int(sec)
-    m, s = divmod(sec, 60)
-    h, m = divmod(m, 60)
-    return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
+BOT_TOKEN = os.getenv("BOT_TOKEN")
+JAMENDO_CLIENT_ID = os.getenv("JAMENDO_CLIENT_ID")
+
+MAX_FILE_SIZE = 45 * 1024 * 1024
+MAX_MEDIA = 10
+MAX_CONCURRENT = 3
+
+dp = Dispatcher()
+semaphore = asyncio.Semaphore(MAX_CONCURRENT)
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+# Qidirilgan musiqa natijalari
+music_results = {}
 
 
-def _base_ydl_opts(is_instagram: bool = False) -> dict:
-    opts = {
+# ================ INSTAGRAM ================
+
+def valid_instagram_url(url):
+    try:
+        parsed = urlparse(url)
+        host = (parsed.hostname or "").lower()
+
+        return (
+            parsed.scheme in ("https", "http")
+            and host in (
+                "instagram.com",
+                "www.instagram.com",
+                "m.instagram.com",
+                "instagr.am",
+                "www.instagr.am"
+            )
+        )
+    except Exception:
+        return False
+
+
+def download_instagram(url, folder):
+    options = {
+        "outtmpl": str(Path(folder) / "%(autonumber)03d.%(ext)s"),
+        "format": "best",
+        "noplaylist": False,
+        "ignoreerrors": False,
         "quiet": True,
         "no_warnings": True,
+        "socket_timeout": 30,
+        "retries": 2,
+        "max_filesize": MAX_FILE_SIZE,
+        "restrictfilenames": True,
     }
-    if is_instagram:
-        if IG_COOKIES and os.path.exists(IG_COOKIE_PATH):
-            opts["cookiefile"] = IG_COOKIE_PATH
+
+    with yt_dlp.YoutubeDL(options) as ydl:
+        ydl.download([url])
+
+    allowed = {".mp4", ".m4v", ".mov", ".jpg", ".jpeg", ".png"}
+
+    files = sorted(
+        p for p in Path(folder).iterdir()
+        if p.is_file() and p.suffix.lower() in allowed
+    )
+
+    if not files:
+        raise ValueError("Media topilmadi.")
+
+    if len(files) > MAX_MEDIA:
+        files = files[:MAX_MEDIA]
+
+    for file in files:
+        if file.stat().st_size > MAX_FILE_SIZE:
+            raise ValueError("Fayl hajmi juda katta.")
+
+    return files
+
+
+async def send_instagram_media(message, files):
+    media = []
+
+    for file in files:
+        item = FSInputFile(file)
+
+        if file.suffix.lower() in (".jpg", ".jpeg", ".png"):
+            media.append(InputMediaPhoto(media=item))
+        else:
+            media.append(InputMediaVideo(media=item))
+
+    if len(media) == 1:
+        item = media[0]
+
+        if isinstance(item, InputMediaPhoto):
+            await message.answer_photo(item.media)
+        else:
+            await message.answer_video(item.media)
+
     else:
-        if YT_COOKIES and os.path.exists(YT_COOKIE_PATH):
-            opts["cookiefile"] = YT_COOKIE_PATH
-    return opts
+        # Telegram media group: 2-10 ta fayl
+        for start in range(0, len(media), 10):
+            batch = media[start:start + 10]
+
+            if len(batch) == 1:
+                item = batch[0]
+                if isinstance(item, InputMediaPhoto):
+                    await message.answer_photo(item.media)
+                else:
+                    await message.answer_video(item.media)
+            else:
+                await message.answer_media_group(media=batch)
 
 
-def _extract_entries(search_prefix: str, query: str, limit: int) -> list[dict]:
-    opts = {
-        **_base_ydl_opts(is_instagram=False),
-        "extract_flat": True,
-        "skip_download": True,
+# ================ JAMENDO MUSIC ================
+
+async def search_music(query):
+    url = "https://api.jamendo.com/v3.0/tracks/"
+
+    params = {
+        "client_id": JAMENDO_CLIENT_ID,
+        "format": "json",
+        "search": query,
+        "limit": 8,
+        "audioformat": "mp32",
+        "audiodlformat": "mp32",
+        "include": "musicinfo",
+        "type": "single albumtrack",
     }
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(f"{search_prefix}{limit}:{query}", download=False)
-        entries = info.get("entries") or []
-        results = []
-        for e in entries:
-            url = e.get("url") or e.get("webpage_url")
-            if not url:
-                continue
-            if not url.startswith("http"):
-                url = f"https://www.youtube.com/watch?v={url}"
-            results.append({
-                "title": e.get("title") or "Noma'lum qo‘shiq",
-                "uploader": e.get("uploader") or e.get("channel") or "",
-                "duration": e.get("duration") or 0,
-                "url": url,
-            })
-        return results
+
+    timeout = aiohttp.ClientTimeout(total=25)
+
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        async with session.get(url, params=params) as response:
+            response.raise_for_status()
+            data = await response.json()
+
+    if data.get("headers", {}).get("status") != "success":
+        raise ValueError("Musiqa katalogidan javob olinmadi.")
+
+    return data.get("results", [])
 
 
-def search_songs(query: str, limit: int = 10) -> list[dict]:
-    try:
-        results = _extract_entries("ytsearch", query, limit)
-        if results:
-            return results
-    except Exception:
-        pass
-    return _extract_entries("scsearch", query, limit)
+def music_keyboard(tracks):
+    rows = []
+
+    for index, track in enumerate(tracks):
+        title = track.get("name", "Noma'lum")
+        artist = track.get("artist_name", "Noma'lum")
+
+        rows.append([
+            InlineKeyboardButton(
+                text=f"🎵 {title[:24]} — {artist[:18]}",
+                callback_data=f"music:{index}"
+            )
+        ])
+
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def _find_downloaded_file(tmp_dir: str, info: dict) -> str:
-    req_dls = info.get("requested_downloads") or []
-    if req_dls and req_dls[0].get("filepath") and os.path.exists(req_dls[0]["filepath"]):
-        return req_dls[0]["filepath"]
-    files = [
-        os.path.join(tmp_dir, name)
-        for name in os.listdir(tmp_dir)
-        if not name.endswith(".part")
-    ]
-    if files:
-        return files[0]
-    raise FileNotFoundError("Fayl saqlanmadi.")
+async def download_music(track, folder):
+    download_url = track.get("audiodownload")
+
+    if not track.get("audiodownload_allowed") or not download_url:
+        raise ValueError("Bu trekni yuklab olishga ruxsat berilmagan.")
+
+    path = Path(folder) / "music.mp3"
+
+    timeout = aiohttp.ClientTimeout(total=120)
+
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        async with session.get(download_url) as response:
+            response.raise_for_status()
+
+            content_type = response.headers.get("Content-Type", "")
+
+            if "text/html" in content_type.lower():
+                raise ValueError("Audio fayl olinmadi.")
+
+            total = 0
+
+            with open(path, "wb") as output:
+                async for chunk in response.content.iter_chunked(65536):
+                    total += len(chunk)
+
+                    if total > MAX_FILE_SIZE:
+                        raise ValueError("Audio fayl juda katta.")
+
+                    output.write(chunk)
+
+    if not path.exists() or path.stat().st_size == 0:
+        raise ValueError("Audio fayl bo'sh.")
+
+    return path
 
 
-def _download_target(target_url: str) -> tuple[str, str, str, str, int]:
-    tmp_dir = tempfile.mkdtemp(prefix="dl_")
-    opts = {
-        **_base_ydl_opts(is_instagram=False),
-        "format": "bestaudio[ext=m4a]/bestaudio/best",
-        "outtmpl": os.path.join(tmp_dir, "%(id)s.%(ext)s"),
-        "noplaylist": True,
-    }
-    try:
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(target_url, download=True)
-            if "entries" in info and info["entries"]:
-                info = info["entries"][0]
-            file_path = _find_downloaded_file(tmp_dir, info)
-            title = info.get("title") or "Musiqa"
-            performer = info.get("artist") or info.get("uploader") or ""
-            duration = int(info.get("duration") or 0)
-            return tmp_dir, file_path, title, performer, duration
-    except Exception:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
-        raise
-
-
-def download_by_url(url: str, title_hint: str = "") -> tuple[str, str, str, str, int]:
-    try:
-        return _download_target(url)
-    except Exception as yt_err:
-        is_youtube = "youtube.com" in url or "youtu.be" in url
-        if is_youtube and title_hint:
-            try:
-                return _download_target(f"scsearch1:{title_hint}")
-            except Exception:
-                pass
-        raise yt_err
-
-
-def download_instagram_video(url: str) -> tuple[str, str, str]:
-    tmp_dir = tempfile.mkdtemp(prefix="ig_")
-    opts = {
-        **_base_ydl_opts(is_instagram=True),
-        "format": "best[ext=mp4]/best",
-        "outtmpl": os.path.join(tmp_dir, "%(id)s.%(ext)s"),
-        "noplaylist": True,
-    }
-    try:
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(url, download=True)
-            if "entries" in info and info["entries"]:
-                info = info["entries"][0]
-            file_path = _find_downloaded_file(tmp_dir, info)
-            caption = (info.get("title") or info.get("description") or "").strip()
-            if len(caption) > 300:
-                caption = caption[:297] + "..."
-            return tmp_dir, file_path, caption
-    except Exception:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
-        raise
-
-
-async def recognize_song_file(file_path: str) -> tuple[str, str] | None:
-    async with Shazam() as shazam:
-        out = await shazam.recognize(file_path)
-    track = out.get("track") if isinstance(out, dict) else getattr(out, "track", None)
-    if not track:
-        return None
-    title = track.get("title") if isinstance(track, dict) else getattr(track, "title", None)
-    artist = track.get("subtitle") if isinstance(track, dict) else getattr(track, "subtitle", None)
-    if not title and not artist:
-        return None
-    return (artist or "").strip(), (title or "").strip()
-
-
-async def send_song_results(target_msg: types.Message, status_msg: types.Message, query: str, header_prefix: str = ""):
-    results = await asyncio.to_thread(search_songs, query, 10)
-    if not results:
-        await status_msg.edit_text(f"{header_prefix}Hech narsa topilmadi. Boshqacha yozib ko‘ring.")
-        return
-
-    search_id = secrets.token_hex(4)
-    if len(SEARCH_CACHE) >= MAX_CACHE:
-        SEARCH_CACHE.pop(next(iter(SEARCH_CACHE)))
-    SEARCH_CACHE[search_id] = results
-
-    lines = [f"{header_prefix}🎧 Natijalar: «{query}»\n"]
-    kb = InlineKeyboardBuilder()
-    for idx, item in enumerate(results, start=1):
-        dur = fmt_duration(item["duration"])
-        lines.append(f"{idx}. {item['title']} ({dur})")
-        kb.button(text=str(idx), callback_data=f"pick:{search_id}:{idx - 1}")
-
-    kb.adjust(5)
-    await status_msg.edit_text("\n".join(lines), reply_markup=kb.as_markup())
-
+# ================ START ================
 
 @dp.message(CommandStart())
-async def start_cmd(message: types.Message):
+async def start(message: Message):
     await message.answer(
-        "🎵 Salom! Men universal musiqa va video botman:\n"
-        "1. Qo‘shiq nomini yozing — barcha variantlarni chiqaraman.\n"
-        "2. Ovozli xabar yoki audio tashlang — qo‘shiq va xonandani topib beraman.\n"
-        "3. Instagram Reels/video linkini yuboring — videoni yuklab beraman."
+        "👋 Assalomu alaykum!\n\n"
+        "🤖 Universal Downloader botiga xush kelibsiz!\n\n"
+        "📸 INSTAGRAM:\n"
+        "• Reels\n"
+        "• Video\n"
+        "• Foto\n"
+        "• Carousel\n\n"
+        "🎵 MUSIC:\n"
+        "• Qo'shiq nomini yozing\n"
+        "• Ijrochi nomini yozing\n"
+        "• Musiqani qidiring va yuklang\n\n"
+        "👇 Havola yoki qo'shiq nomini yuboring."
     )
 
 
-@dp.message(Command("help"))
-async def help_cmd(message: types.Message):
-    await message.answer(
-        "• Matn: qo‘shiq yoki ijrochi nomini yozing.\n"
-        "• Ovozli xabar / audio: qo‘shiqni tinglatib yuboring, nomini va o‘zini topib beraman.\n"
-        "• Instagram link: Reels yoki post havolasini tashlang."
-    )
-
-
-@dp.message(F.voice | F.audio)
-async def handle_voice_or_audio(message: types.Message):
-    media = message.voice or message.audio
-    if not media:
-        return
-
-    status_msg = await message.answer("🎧 Qo‘shiq aniqlanmoqda (Shazam)...")
-    tmp_dir = tempfile.mkdtemp(prefix="shz_")
-    ext = "ogg" if message.voice else "mp3"
-    local_path = os.path.join(tmp_dir, f"sample.{ext}")
-
-    try:
-        await bot.download(media, destination=local_path)
-        found = await recognize_song_file(local_path)
-        if not found:
-            await status_msg.edit_text(
-                "Afsuski, bu ovozdagi qo‘shiqni aniqlay olmadim. Musiqa aniqroq eshitiladigan 5–12 soniyalik ovozli xabar yuborib ko‘ring."
-            )
-            return
-
-        artist, title = found
-        query = f"{artist} - {title}".strip(" -")
-        await send_song_results(
-            message,
-            status_msg,
-            query,
-            header_prefix=f"✅ Topildi: {query}\n\n",
-        )
-    except Exception as e:
-        await status_msg.edit_text(f"Ovozni aniqlashda xatolik: {e}")
-    finally:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
-
+# ================ INSTAGRAM HANDLER ================
 
 @dp.message(F.text)
-async def handle_text(message: types.Message):
+async def handle_text(message: Message):
     text = message.text.strip()
-    if not text or text.startswith("/"):
+
+    if text.startswith("/"):
         return
 
-    ig_match = IG_URL_RE.search(text)
-    if ig_match:
-        ig_url = ig_match.group(0)
-        status_msg = await message.answer("⏳ Instagram videosi yuklanmoqda...")
-        tmp_dir = None
-        try:
-            tmp_dir, file_path, caption = await asyncio.to_thread(download_instagram_video, ig_url)
-            size_mb = os.path.getsize(file_path) / (1024 * 1024)
-            if size_mb > 49.5:
-                await status_msg.edit_text(
-                    f"Video hajmi juda katta ({size_mb:.1f} MB). Telegram botlar 50 MB gacha video yubora oladi."
+    if valid_instagram_url(text):
+        status = await message.answer("⏳ Instagram media yuklanmoqda...")
+
+        async with semaphore:
+            folder = tempfile.mkdtemp(prefix="insta_")
+
+            try:
+                files = await asyncio.to_thread(
+                    download_instagram, text, folder
                 )
-                return
 
-            video = types.FSInputFile(file_path)
-            await message.answer_video(video=video, caption=caption or None)
-            await status_msg.delete()
-        except Exception as e:
-            await status_msg.edit_text(f"Instagram yuklashda xatolik: {e}")
-        finally:
-            if tmp_dir and os.path.exists(tmp_dir):
-                shutil.rmtree(tmp_dir, ignore_errors=True)
+                await status.edit_text("📤 Fayllar yuborilmoqda...")
+
+                await send_instagram_media(message, files)
+
+                await status.delete()
+
+            except Exception as error:
+                logger.exception("Instagram error: %s", error)
+
+                await status.edit_text(
+                    "❌ Yuklab olish amalga oshmadi.\n\n"
+                    "Havolani tekshiring. Profil yopiq yoki "
+                    "Instagram yuklashni cheklagan bo'lishi mumkin."
+                )
+
+            finally:
+                shutil.rmtree(folder, ignore_errors=True)
+
         return
 
-    wait_msg = await message.answer("🔍 Qidirilmoqda...")
-    try:
-        await send_song_results(message, wait_msg, text)
-    except Exception as e:
-        await wait_msg.edit_text(f"Qidiruvda xatolik: {e}")
-
-
-@dp.callback_query(F.data.startswith("pick:"))
-async def handle_pick(call: types.CallbackQuery):
-    parts = call.data.split(":")
-    if len(parts) != 3:
-        await call.answer("Noto‘g‘ri tugma.", show_alert=True)
-        return
-
-    _, search_id, idx_str = parts
-    results = SEARCH_CACHE.get(search_id)
-    if not results:
-        await call.answer("Ro‘yxat eskirgan. Qo‘shiq nomini qaytadan yozing.", show_alert=True)
-        return
-
-    idx = int(idx_str)
-    if idx < 0 or idx >= len(results):
-        await call.answer("Topilmadi.", show_alert=True)
-        return
-
-    item = results[idx]
-    await call.answer("⏳ Yuklanmoqda...")
-    status_msg = await call.message.answer(f"⏳ Yuklanmoqda: {item['title']}...")
-
-    tmp_dir = None
-    try:
-        tmp_dir, file_path, title, performer, duration = await asyncio.to_thread(
-            download_by_url, item["url"], item["title"]
+    # Instagram bo'lmasa, musiqa qidiramiz
+    if not JAMENDO_CLIENT_ID:
+        await message.answer(
+            "⚠️ Musiqa qidirish uchun JAMENDO_CLIENT_ID sozlanmagan."
         )
-        size_mb = os.path.getsize(file_path) / (1024 * 1024)
-        if size_mb > 49.5:
-            await status_msg.edit_text(
-                f"Fayl hajmi juda katta ({size_mb:.1f} MB). Telegram botlar 50 MB gacha audio yubora oladi."
-            )
+        return
+
+    status = await message.answer("🔎 Musiqa qidirilmoqda...")
+
+    try:
+        tracks = await search_music(text)
+
+        if not tracks:
+            await status.edit_text("😔 Hech qanday musiqa topilmadi.")
             return
 
-        audio = types.FSInputFile(file_path)
-        await call.message.answer_audio(
-            audio=audio,
-            title=title,
-            performer=performer or None,
-            duration=duration or None,
-        )
-        await status_msg.delete()
-    except Exception as e:
-        await status_msg.edit_text(f"Yuklashda xatolik: {e}")
-    finally:
-        if tmp_dir and os.path.exists(tmp_dir):
-            shutil.rmtree(tmp_dir, ignore_errors=True)
+        user_id = message.from_user.id
+        music_results[user_id] = tracks
 
+        await status.edit_text(
+            "🎵 Topilgan musiqalar:\n\n"
+            "Kerakli qo'shiqni tanlang:",
+            reply_markup=music_keyboard(tracks)
+        )
+
+    except Exception as error:
+        logger.exception("Music search error: %s", error)
+
+        await status.edit_text(
+            "❌ Musiqa qidirishda xatolik yuz berdi."
+        )
+
+
+# ================ MUSIC CALLBACK ================
+
+@dp.callback_query(F.data.startswith("music:"))
+async def choose_music(callback: CallbackQuery):
+    user_id = callback.from_user.id
+
+    tracks = music_results.get(user_id, [])
+
+    try:
+        index = int(callback.data.split(":")[1])
+        track = tracks[index]
+    except (ValueError, IndexError):
+        await callback.answer("Natija eskirgan. Qayta qidiring.")
+        return
+
+    title = track.get("name", "Noma'lum")
+    artist = track.get("artist_name", "Noma'lum")
+
+    allowed = (
+        track.get("audiodownload_allowed")
+        and track.get("audiodownload")
+    )
+
+    if not allowed:
+        await callback.answer(
+            "Bu trekni yuklab olishga ruxsat yo'q.",
+            show_alert=True
+        )
+        return
+
+    keyboard = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="🎧 Telegram audio",
+                    callback_data=f"get:{index}:audio"
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="📥 MP3 fayl",
+                    callback_data=f"get:{index}:file"
+                )
+            ]
+        ]
+    )
+
+    await callback.message.answer(
+        f"🎵 {title}\n"
+        f"👤 Ijrochi: {artist}\n\n"
+        "Qaysi ko'rinishda olmoqchisiz?",
+        reply_markup=keyboard
+    )
+
+    await callback.answer()
+
+
+# ================ MUSIC DOWNLOAD ================
+
+@dp.callback_query(F.data.startswith("get:"))
+async def get_music(callback: CallbackQuery, bot: Bot):
+    user_id = callback.from_user.id
+
+    try:
+        _, index_text, mode = callback.data.split(":")
+        track = music_results[user_id][int(index_text)]
+    except (ValueError, IndexError, KeyError):
+        await callback.answer("Natija topilmadi. Qayta qidiring.")
+        return
+
+    await callback.answer("Yuklanmoqda...")
+
+    status = await callback.message.answer("⏳ Audio yuklanmoqda...")
+    folder = tempfile.mkdtemp(prefix="music_")
+
+    try:
+        async with semaphore:
+            path = await download_music(track, folder)
+
+            title = track.get("name", "Music")
+            artist = track.get("artist_name", "Unknown")
+
+            caption = f"🎵 {title}\n👤 {artist}"
+
+            if mode == "audio":
+                await bot.send_audio(
+                    chat_id=callback.message.chat.id,
+                    audio=FSInputFile(path),
+                    title=title[:64],
+                    performer=artist[:64],
+                    caption=caption
+                )
+            else:
+                await bot.send_document(
+                    chat_id=callback.message.chat.id,
+                    document=FSInputFile(
+                        path, filename="music.mp3"
+                    ),
+                    caption=caption
+                )
+
+        await status.delete()
+
+    except Exception as error:
+        logger.exception("Music download error: %s", error)
+
+        await status.edit_text(
+            "❌ Audio yuklab olinmadi. Keyinroq urinib ko'ring."
+        )
+
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+# ================ MAIN ================
 
 async def main():
-    print("Bot ishga tushdi!")
-    await dp.start_polling(bot)
+    if not BOT_TOKEN:
+        raise RuntimeError("BOT_TOKEN kiritilmagan!")
+
+    if not JAMENDO_CLIENT_ID:
+        logger.warning("JAMENDO_CLIENT_ID kiritilmagan!")
+
+    bot = Bot(token=BOT_TOKEN)
+
+    try:
+        await dp.start_polling(bot)
+    finally:
+        await bot.session.close()
 
 
 if __name__ == "__main__":
     asyncio.run(main())
+ADMIN_IDS = {6582295962}
+
+def is_admin(user_id):
+    return user_id in ADMIN_IDS
